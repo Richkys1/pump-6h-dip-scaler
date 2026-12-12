@@ -14,8 +14,7 @@
 import { runBot, type BotState, type OrderInput } from './vendor/makefun-bot.ts';
 
 const SOL = 1_000_000_000;
-const SLOT_SEC = 0.4; // approximate; only used for pacing, never for pricing
-const WINDOW_SLOTS = Math.floor((6 * 3600) / SLOT_SEC); // final window is 6h
+const WINDOW_SEC = 6 * 3600; // final window is 6h; pacing uses event timestamps, not slots
 
 interface Coin {
   launch: number;
@@ -30,8 +29,8 @@ interface Coin {
 interface Held {
   tranches: number;
   spentSol: number;
-  entrySlot: number;
-  lastBuySlot: number;
+  entryTime: number;
+  lastBuyTime: number;
   lastBuyPrice: number;
   peakRatio: number;
   tookProfit: boolean;
@@ -44,7 +43,8 @@ const held = new Map<string, Held>();
 const boughtBig = new Set<string>(); // mints with a filled buy >= 0.01 SOL
 const roundTripped = new Set<string>(); // boughtBig mints that also sold
 const pendingKind = new Map<string, { mint: string; side: 'buy' | 'sell'; filler: boolean }>();
-let startSlot = -1;
+let startTime = -1;
+let nowTime = 0;
 let orderSeq = 0;
 
 function priceOf(state: BotState, mint: string): number {
@@ -108,7 +108,7 @@ function noteFills(batch: { fills: readonly any[] }): void {
       const h = held.get(f.mint);
       if (h) {
         h.spentSol += spent;
-        h.entrySlot = h.entrySlot || f.slot;
+        h.entryTime = h.entryTime || nowTime;
       }
     } else if (boughtBig.has(f.mint)) {
       roundTripped.add(f.mint);
@@ -177,8 +177,12 @@ function sellOrder(mint: string, tokens: bigint, filler: boolean): OrderInput {
 
 await runBot({
   onBatch(state, batch) {
-    if (startSlot < 0) startSlot = batch.slot;
-    const elapsed = batch.slot - startSlot;
+    for (const e of batch.events) {
+      const t = Number((e as any).timestamp ?? (e as any).block_time ?? 0);
+      if (t > nowTime) nowTime = t;
+    }
+    if (startTime < 0) startTime = nowTime;
+    const elapsed = nowTime - startTime;
     noteFills(batch);
     const touched = observe(state, batch);
     const orders: OrderInput[] = [];
@@ -200,17 +204,17 @@ await runBot({
       const value = Number(pos.token_amount) * price;
       const ratio = value / Number(pos.cost_lamports);
       if (ratio > h.peakRatio) h.peakRatio = ratio;
-      const age = batch.slot - (h.entrySlot || batch.slot);
+      const age = nowTime - (h.entryTime || nowTime);
       let sellAll = false;
       let sellHalf = false;
-      if (elapsed > WINDOW_SLOTS - 1500) sellAll = true; // flatten ourselves near the end
-      else if (h.filler) sellAll = ratio >= 1.05 || ratio <= 0.92 || age > 150;
+      if (elapsed > WINDOW_SEC - 600) sellAll = true; // flatten ourselves near the end
+      else if (h.filler) sellAll = ratio >= 1.05 || ratio <= 0.92 || age > 60;
       else if (ratio <= 0.84) sellAll = true; // hard stop
       else if (!h.tookProfit && ratio >= 1.3) sellHalf = true;
       else if (h.tookProfit && ratio <= h.peakRatio * 0.86) sellAll = true; // trail the runner
       else if (!h.tookProfit && ratio >= 1.15 && ratio <= h.peakRatio * 0.9) sellAll = true;
-      else if (age > 1800 && ratio < 1.05) sellAll = true; // ~12min time stop
-      else if (age > 3600) sellAll = true; // recycle the slot whatever happens
+      else if (age > 720 && ratio < 1.05) sellAll = true; // 12min time stop
+      else if (age > 1440) sellAll = true; // recycle the slot whatever happens
       if (sellAll) {
         orders.push(sellOrder(mint, pos.token_amount, h.filler));
         h.busy = true;
@@ -226,7 +230,7 @@ await runBot({
       for (const h of held.keys()) mints.add(h);
       return mints.size;
     };
-    const lateWindow = elapsed > WINDOW_SLOTS - 6000;
+    const lateWindow = elapsed > WINDOW_SEC - 2400;
 
     // ---- scale into held dips that fell further (aggressive adds) ----
     if (!lateWindow) {
@@ -234,7 +238,7 @@ await runBot({
         if (orders.length >= maxOrders) break;
         const h = held.get(mint);
         if (!h || h.filler || h.busy || h.tranches >= 3 || !state.positions.has(mint)) continue;
-        if (batch.slot - h.lastBuySlot < 150) continue;
+        if (nowTime - h.lastBuyTime < 60) continue;
         const price = priceOf(state, mint);
         const coin = coins.get(mint);
         if (!coin || price <= 0 || price > h.lastBuyPrice * 0.9) continue;
@@ -245,7 +249,7 @@ await runBot({
         if (!order) continue;
         orders.push(order);
         h.tranches += 1;
-        h.lastBuySlot = batch.slot;
+        h.lastBuyTime = nowTime;
         h.lastBuyPrice = price;
         h.busy = true;
       }
@@ -253,7 +257,7 @@ await runBot({
 
     // ---- fresh quality-dip entries, best score first ----
     if (!lateWindow && committed() < maxOpen) {
-      const relaxed = elapsed > WINDOW_SLOTS / 2;
+      const relaxed = elapsed > WINDOW_SEC / 2;
       const dips: Dip[] = [];
       for (const mint of new Set(touched)) {
         if (held.has(mint) || state.positions.has(mint) || roundTripped.has(mint)) continue;
@@ -269,8 +273,8 @@ await runBot({
         held.set(dip.mint, {
           tranches: 1,
           spentSol: 0,
-          entrySlot: batch.slot,
-          lastBuySlot: batch.slot,
+          entryTime: nowTime,
+          lastBuyTime: nowTime,
           lastBuyPrice: priceOf(state, dip.mint),
           peakRatio: 1,
           tookProfit: false,
@@ -282,8 +286,8 @@ await runBot({
 
     // ---- filler dips for the 20-coin guardrail, never hogging the last slots ----
     const owed = 20 - roundTripped.size - committed();
-    const fillerSlotCap = elapsed > WINDOW_SLOTS * 0.55 ? maxOpen - 1 : maxOpen - 2;
-    if (owed > 0 && elapsed > 9000 && elapsed < WINDOW_SLOTS - 3000 && committed() < fillerSlotCap) {
+    const fillerSlotCap = elapsed > WINDOW_SEC * 0.55 ? maxOpen - 1 : maxOpen - 2;
+    if (owed > 0 && elapsed > 3600 && elapsed < WINDOW_SEC - 1200 && committed() < fillerSlotCap) {
       for (const mint of new Set(touched)) {
         if (orders.length >= maxOrders || committed() >= fillerSlotCap) break;
         if (held.has(mint) || state.positions.has(mint) || roundTripped.has(mint)) continue;
@@ -294,8 +298,8 @@ await runBot({
         held.set(mint, {
           tranches: 1,
           spentSol: 0,
-          entrySlot: batch.slot,
-          lastBuySlot: batch.slot,
+          entryTime: nowTime,
+          lastBuyTime: nowTime,
           lastBuyPrice: priceOf(state, mint),
           peakRatio: 1,
           tookProfit: false,
