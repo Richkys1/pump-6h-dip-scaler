@@ -1,8 +1,9 @@
 // Dip Scaler — buy-the-dip with aggressive tranche scaling on pump.fun paper replay.
 //
 // Thesis: a coin that already proved demand (ran to >=3x its launch price on a real
-// reserve with many distinct buyers) and then retraced hard is a better buy than a
-// fresh launch, provided the bounce off the trough shows buyers stepping back in.
+// reserve with many distinct buyers) and then dipped 15-45% off its peak is a better
+// buy than a fresh launch, provided the bounce off the trough shows buyers stepping
+// back in. Deeper than ~45% off peak is usually a collapse, not a dip, and is skipped.
 // We scale in harder as the dip deepens (0.15 -> 0.24 -> 0.38 SOL tranches, each
 // add needs a further ~10% drop), take half off at +30%, trail the rest, and cut
 // at -16% or on a time stop so a dead coin never squats on one of the 5 slots.
@@ -133,11 +134,12 @@ function qualityDip(mint: string, price: number, relaxed: boolean): Dip | null {
   const minRun = relaxed ? 2.2 : 3.0;
   const minReserve = relaxed ? 8 : 12;
   const minBuyers = relaxed ? 18 : 25;
-  const maxOffPeak = relaxed ? 0.7 : 0.65;
+  const maxOffPeak = relaxed ? 0.88 : 0.85;
   const minAbove = relaxed ? 1.35 : 1.6;
-  const minBounce = relaxed ? 0.08 : 0.12;
+  const minBounce = relaxed ? 0.04 : 0.06;
   if (runMultiple < minRun || coin.reserveSol < minReserve || coin.buyers.size < minBuyers) return null;
-  if (offPeak > maxOffPeak || aboveLaunch < minAbove || bounce < minBounce) return null;
+  // A dip, not a collapse: below ~55% of peak the coin is usually dying, not dipping.
+  if (offPeak > maxOffPeak || offPeak < 0.55 || aboveLaunch < minAbove || bounce < minBounce) return null;
   const score = runMultiple * (1 + bounce * 4) * Math.min(coin.reserveSol, 60) / 60;
   return { mint, score, strong: bounce >= 0.2 && coin.reserveSol >= 25 };
 }
@@ -146,10 +148,10 @@ function qualityDip(mint: string, price: number, relaxed: boolean): Dip | null {
 function fillerDip(mint: string, price: number): boolean {
   const coin = coins.get(mint);
   if (!coin || coin.complete || price <= 0) return false;
-  if (coin.reserveSol < 8 || coin.buyers.size < 15) return false;
-  if (coin.peak / coin.launch < 2 || price / coin.peak > 0.8) return false;
-  if (price / coin.launch < 1.2) return false;
-  return coin.trough > 0 && price / coin.trough - 1 >= 0.05;
+  if (coin.reserveSol < 10 || coin.buyers.size < 20) return false;
+  if (coin.peak / coin.launch < 2.5 || price / coin.peak > 0.88 || price / coin.peak < 0.6) return false;
+  if (price / coin.launch < 1.4) return false;
+  return coin.trough > 0 && price / coin.trough - 1 >= 0.04;
 }
 
 function buyOrder(state: BotState, mint: string, wantSol: number, filler: boolean): OrderInput | null {
@@ -208,7 +210,7 @@ await runBot({
       let sellAll = false;
       let sellHalf = false;
       if (elapsed > WINDOW_SEC - 600) sellAll = true; // flatten ourselves near the end
-      else if (h.filler) sellAll = ratio >= 1.05 || ratio <= 0.92 || age > 60;
+      else if (h.filler) sellAll = ratio >= 1.1 || ratio <= 0.92 || age > 180;
       else if (ratio <= 0.84) sellAll = true; // hard stop
       else if (!h.tookProfit && ratio >= 1.3) sellHalf = true;
       else if (h.tookProfit && ratio <= h.peakRatio * 0.86) sellAll = true; // trail the runner
@@ -287,7 +289,7 @@ await runBot({
     // ---- filler dips for the 20-coin guardrail, never hogging the last slots ----
     const owed = 20 - roundTripped.size - committed();
     const fillerSlotCap = elapsed > WINDOW_SEC * 0.55 ? maxOpen - 1 : maxOpen - 2;
-    if (owed > 0 && elapsed > 3600 && elapsed < WINDOW_SEC - 1200 && committed() < fillerSlotCap) {
+    if (owed > 0 && elapsed > 1800 && elapsed < WINDOW_SEC - 1200 && committed() < fillerSlotCap) {
       for (const mint of new Set(touched)) {
         if (orders.length >= maxOrders || committed() >= fillerSlotCap) break;
         if (held.has(mint) || state.positions.has(mint) || roundTripped.has(mint)) continue;
