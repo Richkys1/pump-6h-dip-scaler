@@ -15,7 +15,7 @@
 import { runBot, type BotState, type OrderInput } from './vendor/makefun-bot.ts';
 
 const SOL = 1_000_000_000;
-const WINDOW_SEC = 6 * 3600; // final window is 6h; pacing uses event timestamps, not slots
+const WINDOW_SEC = 6 * 3600; // final window is 6h (dev replay is longer); pacing uses event timestamps
 
 interface Coin {
   launch: number;
@@ -25,6 +25,8 @@ interface Coin {
   trades: number;
   reserveSol: number;
   complete: boolean;
+  firstTime: number;
+  peakTime: number;
 }
 
 interface Held {
@@ -57,7 +59,10 @@ function priceOf(state: BotState, mint: string): number {
 function coinFor(mint: string, price: number): Coin {
   let coin = coins.get(mint);
   if (!coin) {
-    coin = { launch: price, peak: price, trough: price, buyers: new Set(), trades: 0, reserveSol: 0, complete: false };
+    coin = {
+      launch: price, peak: price, trough: price, buyers: new Set(), trades: 0,
+      reserveSol: 0, complete: false, firstTime: nowTime, peakTime: nowTime,
+    };
     coins.set(mint, coin);
   }
   return coin;
@@ -79,6 +84,7 @@ function observe(state: BotState, batch: { events: readonly any[] }): string[] {
       if (p > coin.peak) {
         coin.peak = p;
         coin.trough = p;
+        coin.peakTime = nowTime;
       } else if (p < coin.trough) {
         coin.trough = p;
       }
@@ -127,6 +133,8 @@ interface Dip {
 function qualityDip(mint: string, price: number, relaxed: boolean): Dip | null {
   const coin = coins.get(mint);
   if (!coin || coin.complete || price <= 0) return null;
+  // Fresh coins only: a dip hours after the peak is a stale, abandoned curve.
+  if (nowTime - coin.firstTime > 7200 || nowTime - coin.peakTime > 1800) return null;
   const runMultiple = coin.peak / coin.launch;
   const aboveLaunch = price / coin.launch;
   const offPeak = price / coin.peak;
@@ -148,6 +156,7 @@ function qualityDip(mint: string, price: number, relaxed: boolean): Dip | null {
 function fillerDip(mint: string, price: number): boolean {
   const coin = coins.get(mint);
   if (!coin || coin.complete || price <= 0) return false;
+  if (nowTime - coin.firstTime > 7200 || nowTime - coin.peakTime > 1800) return false;
   if (coin.reserveSol < 10 || coin.buyers.size < 20) return false;
   if (coin.peak / coin.launch < 2.5 || price / coin.peak > 0.88 || price / coin.peak < 0.6) return false;
   if (price / coin.launch < 1.4) return false;
@@ -166,7 +175,7 @@ function buyOrder(state: BotState, mint: string, wantSol: number, filler: boolea
     side: 'buy',
     mint,
     quote_lamports: BigInt(Math.floor(amountSol * SOL)),
-    max_slippage_bps: 1200,
+    max_slippage_bps: 300,
     client_id: clientId,
   };
 }
@@ -209,14 +218,13 @@ await runBot({
       const age = nowTime - (h.entryTime || nowTime);
       let sellAll = false;
       let sellHalf = false;
-      if (elapsed > WINDOW_SEC - 600) sellAll = true; // flatten ourselves near the end
-      else if (h.filler) sellAll = ratio >= 1.1 || ratio <= 0.92 || age > 180;
-      else if (ratio <= 0.84) sellAll = true; // hard stop
-      else if (!h.tookProfit && ratio >= 1.3) sellHalf = true;
-      else if (h.tookProfit && ratio <= h.peakRatio * 0.86) sellAll = true; // trail the runner
-      else if (!h.tookProfit && ratio >= 1.15 && ratio <= h.peakRatio * 0.9) sellAll = true;
-      else if (age > 720 && ratio < 1.05) sellAll = true; // 12min time stop
-      else if (age > 1440) sellAll = true; // recycle the slot whatever happens
+      if (h.filler) sellAll = ratio >= 1.1 || ratio <= 0.92 || age > 180;
+      else if (ratio <= 0.89) sellAll = true; // hard stop
+      else if (!h.tookProfit && ratio >= 1.18) sellHalf = true;
+      else if (h.tookProfit && ratio <= h.peakRatio * 0.91) sellAll = true; // trail the runner
+      else if (!h.tookProfit && ratio >= 1.1 && ratio <= h.peakRatio * 0.93) sellAll = true;
+      else if (age > 360 && ratio < 1.03) sellAll = true; // 6min time stop
+      else if (age > 900) sellAll = true; // recycle the slot whatever happens
       if (sellAll) {
         orders.push(sellOrder(mint, pos.token_amount, h.filler));
         h.busy = true;
@@ -232,7 +240,7 @@ await runBot({
       for (const h of held.keys()) mints.add(h);
       return mints.size;
     };
-    const lateWindow = elapsed > WINDOW_SEC - 2400;
+    const lateWindow = false; // window length is not announced; the harness flattens at the end
 
     // ---- scale into held dips that fell further (aggressive adds) ----
     if (!lateWindow) {
@@ -244,6 +252,7 @@ await runBot({
         const price = priceOf(state, mint);
         const coin = coins.get(mint);
         if (!coin || price <= 0 || price > h.lastBuyPrice * 0.9) continue;
+        if (coin.trough <= 0 || price / coin.trough - 1 < 0.05) continue; // add on reclaim, not freefall
         if (price / coin.launch < 1.3 || coin.reserveSol < 10) continue;
         const want = 0.15 * Math.pow(1.6, h.tranches);
         if (h.spentSol + want > 0.95) continue;
@@ -259,7 +268,7 @@ await runBot({
 
     // ---- fresh quality-dip entries, best score first ----
     if (!lateWindow && committed() < maxOpen) {
-      const relaxed = elapsed > WINDOW_SEC / 2;
+      const relaxed = false; // strict quality all window; filler covers the guardrail
       const dips: Dip[] = [];
       for (const mint of new Set(touched)) {
         if (held.has(mint) || state.positions.has(mint) || roundTripped.has(mint)) continue;
@@ -289,7 +298,7 @@ await runBot({
     // ---- filler dips for the 20-coin guardrail, never hogging the last slots ----
     const owed = 20 - roundTripped.size - committed();
     const fillerSlotCap = elapsed > WINDOW_SEC * 0.55 ? maxOpen - 1 : maxOpen - 2;
-    if (owed > 0 && elapsed > 1800 && elapsed < WINDOW_SEC - 1200 && committed() < fillerSlotCap) {
+    if (owed > 0 && elapsed > 1800 && committed() < fillerSlotCap) {
       for (const mint of new Set(touched)) {
         if (orders.length >= maxOrders || committed() >= fillerSlotCap) break;
         if (held.has(mint) || state.positions.has(mint) || roundTripped.has(mint)) continue;
